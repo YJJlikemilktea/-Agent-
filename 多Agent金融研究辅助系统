@@ -1,0 +1,1681 @@
+# requirements.txt
+openai>=1.0.0
+pydantic>=2.0.0
+faiss-cpu>=1.7.4
+numpy>=1.24.0
+aiohttp>=3.8.0
+fastapi>=0.100.0
+uvicorn>=0.23.0
+tiktoken>=0.5.0
+tenacity>=8.2.0
+python-dotenv>=1.0.0
+# config.py
+import os
+from dotenv import load_dotenv
+from typing import Dict, Any
+
+load_dotenv()
+
+class Config:
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "sk-mock-key")
+    LLM_MODEL_RESEARCH: str = "gpt-4-turbo"
+    LLM_MODEL_ANALYSIS: str = "gpt-4-turbo"
+    LLM_MODEL_WRITING: str = "gpt-4-0125-preview"
+    LLM_MODEL_ORCHESTRATOR: str = "gpt-4-turbo"
+    EMBEDDING_MODEL: str = "text-embedding-3-small"
+    MAX_TOKENS_RESEARCH: int = 4096
+    MAX_TOKENS_ANALYSIS: int = 4096
+    MAX_TOKENS_WRITING: int = 8192
+    TEMPERATURE: float = 0.2
+    VECTOR_STORE_PATH: str = "./vector_store"
+    MEMORY_K: int = 10
+    RETRY_COUNT: int = 3
+    RETRY_DELAY: float = 2.0
+    USE_MOCK_SEARCH: bool = os.getenv("USE_MOCK", "true").lower() == "true"
+    USE_MOCK_FINANCIAL: bool = os.getenv("USE_MOCK", "true").lower() == "true"
+    SERPAPI_KEY: str = os.getenv("SERPAPI_KEY", "")
+    FINANCIAL_DATA_API_KEY: str = os.getenv("FINANCIAL_DATA_API_KEY", "")
+
+config = Config()
+# models.py
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any, Literal
+from enum import Enum
+import uuid
+from datetime import datetime
+
+class AgentRole(str, Enum):
+    RESEARCH = "research"
+    ANALYSIS = "analysis"
+    WRITING = "writing"
+    ORCHESTRATOR = "orchestrator"
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+class Source(BaseModel):
+    title: str
+    url: str
+    snippet: str
+    relevance_score: float = 0.0
+    date: Optional[str] = None
+
+class ResearchResult(BaseModel):
+    topic: str
+    sources: List[Source] = Field(default_factory=list)
+    key_findings: str = ""
+    policy_documents: List[Source] = Field(default_factory=list)
+    raw_notes: str = ""
+
+class FinancialMetrics(BaseModel):
+    company_name: str
+    fiscal_year: int
+    revenue: float
+    net_income: float
+    total_assets: float
+    total_liabilities: float
+    current_ratio: float
+    debt_to_equity: float
+    interest_coverage: float
+    free_cash_flow: float
+    altman_z_score: Optional[float] = None
+    probability_of_default: Optional[float] = None
+
+class IndustryAnalysis(BaseModel):
+    industry: str
+    growth_rate: float
+    competitive_landscape: str
+    regulatory_environment: str
+    swot: Dict[str, str] = Field(default_factory=dict)
+    peers_comparison: List[Dict[str, Any]] = Field(default_factory=list)
+
+class CreditRiskAssessment(BaseModel):
+    bond_issuer: str
+    credit_rating: str
+    default_probability: float
+    recovery_rate: float
+    key_risk_factors: List[str] = Field(default_factory=list)
+    early_warning_signals: List[str] = Field(default_factory=list)
+    scenario_analysis: Dict[str, Any] = Field(default_factory=dict)
+
+class AnalysisResult(BaseModel):
+    company_name: str
+    metrics: FinancialMetrics
+    industry_analysis: IndustryAnalysis
+    credit_risk: CreditRiskAssessment
+    summary: str
+
+class WritingDraft(BaseModel):
+    title: str
+    abstract: str
+    sections: Dict[str, str] = Field(default_factory=dict)
+    references: List[str] = Field(default_factory=list)
+    logic_checks: List[Dict[str, Any]] = Field(default_factory=list)
+    word_count: int = 0
+
+class Task(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    description: str
+    agent_role: AgentRole
+    status: TaskStatus = TaskStatus.PENDING
+    input_data: Dict[str, Any] = Field(default_factory=dict)
+    output_data: Dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=datetime.now)
+    updated_at: datetime = Field(default_factory=datetime.now)
+    parent_task_id: Optional[str] = None
+    dependencies: List[str] = Field(default_factory=list)
+    retry_count: int = 0
+    error_message: Optional[str] = None
+
+class ResearchProject(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    topic: str
+    research_goal: str
+    tasks: List[Task] = Field(default_factory=list)
+    final_report: Optional[str] = None
+    status: TaskStatus = TaskStatus.PENDING
+    created_at: datetime = Field(default_factory=datetime.now)
+# prompts.py
+from typing import Dict, Any
+
+SYSTEM_PROMPTS = {
+    "orchestrator": """You are an expert financial research project orchestrator. Your job is to decompose a complex financial research topic into a sequence of tasks for three specialized agents: Research, Analysis, and Writing.
+
+Each task must specify:
+- agent_role: "research", "analysis", or "writing"
+- description: detailed instructions
+- dependencies: list of task ids that must complete before this task
+- input_data: initial context (can be empty)
+
+Available capabilities:
+- Research Agent: literature search, policy document retrieval, market news aggregation, academic paper search
+- Analysis Agent: financial statement analysis, credit risk modeling (Altman Z-score, Merton model), industry competitive analysis (Porter's Five Forces), scenario analysis
+- Writing Agent: draft report sections, ensure logical consistency, format citations, check for contradictions
+
+The final output must include a Writing task that compiles all results into a full academic/industry report.
+
+Output a JSON list of tasks (minimum 5 tasks).""",
+    
+    "research": """You are a specialized financial research agent. Your task is to find and synthesize information from various sources.
+
+You have access to tools:
+- search_literature(query, num_results=10): Search academic papers, articles, reports
+- search_policy(query, jurisdiction="cn"): Search policy documents and regulations
+- search_news(query, days=90): Get recent financial news
+
+For each search, you should generate multiple query variations to ensure comprehensive coverage.
+After retrieval, you must:
+1. Filter out low-relevance results (relevance < 0.6)
+2. Cluster findings by theme
+3. Extract key facts, statistics, and viewpoints
+4. Provide a structured summary with citations
+5. Note any conflicting information
+
+Output format: a ResearchResult-like structured document.""",
+
+    "analysis": """You are a financial analysis agent specialized in corporate credit and industry analysis.
+
+You have tools:
+- get_financials(company_name, years=[2020,2021,2022,2023]): Retrieves key financial metrics
+- calculate_altman_z(metrics): Computes Altman Z-score and probability of default
+- analyze_industry(company_name): Returns industry growth, competition, regulation
+- credit_risk_assessment(company_name, bond_details): Full credit risk report including scenario analysis
+
+When analyzing:
+1. Perform horizontal (peers) and vertical (time-series) analysis
+2. Calculate liquidity, solvency, profitability ratios
+3. Apply Altman Z''-score for emerging markets
+4. Conduct sensitivity analysis on key assumptions
+5. Identify early warning signals of financial distress
+6. Compare with industry benchmarks
+
+Output a comprehensive AnalysisResult.""",
+
+    "writing": """You are an academic and professional financial report writer. Your task is to synthesize research and analysis into a coherent, logically consistent report.
+
+You have tools:
+- generate_section(title, content_instructions, context): Draft a section
+- check_consistency(section_a, section_b): Check for logical contradictions between sections
+- format_references(sources): Format references in APA/Chicago style
+- check_plagiarism_style(text): Ensure originality and academic tone
+
+Your report must:
+1. Follow standard structure: Abstract, Introduction, Literature Review, Methodology, Analysis, Discussion, Conclusion, References
+2. Maintain consistent terminology and units throughout
+3. Cross-reference findings between sections
+4. Ensure all claims are supported by cited evidence
+5. Use appropriate financial terminology
+6. Include transition sentences between sections
+7. Apply logical consistency checks after each draft
+
+After drafting, run check_consistency on adjacent section pairs and fix issues.""",
+
+    "consistency_checker": """You are a logical consistency checker for financial reports. Given two sections of a report, identify any:
+- Contradictory statements or figures
+- Inconsistent use of terminology (e.g., "EBITDA" vs "operating income")
+- Conflicting conclusions or recommendations
+- Missing logical flow between sections
+- Unsupported claims
+
+Provide a structured list of issues with severity (high/medium/low) and suggested fixes.""",
+
+    "subtopic_generator": """Given a broad financial research topic, generate 5-7 specific subtopics that cover different dimensions:
+1. Macro-economic context
+2. Industry dynamics
+3. Company-specific fundamentals
+4. Regulatory and policy environment
+5. Risk factors and mitigation
+6. Comparative analysis (peers/history)
+7. Future outlook and scenarios
+
+Output as a JSON list.""",
+
+    "relevance_scorer": """Rate the relevance of a search result to the query on a scale of 0 to 1. Consider:
+- Semantic match with query intent
+- Credibility of source
+- Recency of information
+- Depth of content
+
+Output: {"score": 0.0-1.0, "reasoning": "brief justification"}""",
+
+    "financial_analyst_system": """You are simulating a financial data API. Given a company name and year, return realistic financial metrics in JSON. Use your knowledge to generate plausible numbers for well-known companies, or reasonable estimates for hypothetical ones. Include: revenue, net_income, total_assets, total_liabilities, current_assets, current_liabilities, ebit, interest_expense, retained_earnings, market_value_equity, book_value_equity, sales, free_cash_flow, total_debt. Ensure consistency (e.g., assets = liabilities + equity).""",
+
+    "industry_expert_system": """You are an industry analysis expert. Given a company name, identify its primary industry and provide:
+- Industry growth rate (last 3 years)
+- Competitive landscape (top players, market share)
+- Regulatory environment (key policies, risks)
+- SWOT analysis
+- Peer comparison on key metrics (revenue growth, margins, leverage)
+Output as structured JSON."""
+}
+
+USER_PROMPT_TEMPLATES = {
+    "research_task": "Research topic: {topic}\nAdditional context: {context}\nFocus areas: {focus_areas}\nProduce a comprehensive research summary with sources.",
+    "analysis_task": "Analyze company: {company_name}\nAnalysis type: {analysis_type}\nTime period: {years}\nAdditional requirements: {requirements}",
+    "writing_task": "Write a report on: {topic}\nTarget audience: {audience}\nStyle: {style}\nBased on research: {research_summary}\nBased on analysis: {analysis_summary}\nRequired sections: {sections}",
+    "subtopic_task": "Break down the following research topic into subtopics: {topic}",
+}
+# memory/vector_store.py
+import numpy as np
+import pickle
+import os
+from typing import List, Dict, Any, Optional
+import faiss
+from openai import OpenAI
+from config import config
+import tiktoken
+import hashlib
+import json
+
+class LongTermMemory:
+    """Vector-based memory for long context research sessions."""
+    
+    def __init__(self, dimension: int = 1536, store_path: str = None):
+        self.dimension = dimension
+        self.store_path = store_path or config.VECTOR_STORE_PATH
+        self.index = faiss.IndexFlatL2(dimension)
+        self.documents: List[Dict[str, Any]] = []
+        self.embedding_model = config.EMBEDDING_MODEL
+        self._client = None
+        self._load_if_exists()
+    
+    @property
+    def client(self):
+        if self._client is None:
+            self._client = OpenAI(api_key=config.OPENAI_API_KEY)
+        return self._client
+    
+    def _embed(self, texts: List[str]) -> np.ndarray:
+        """Get embeddings for texts using OpenAI API."""
+        # Mock implementation for speed; replace with real API call in production
+        if config.USE_MOCK_SEARCH:
+            # Generate pseudo-embeddings based on hash for reproducibility
+            embeddings = []
+            for text in texts:
+                hash_bytes = hashlib.sha256(text.encode()).digest()[:self.dimension]
+                vec = np.frombuffer(hash_bytes, dtype=np.uint8).astype(np.float32)
+                vec = vec / np.linalg.norm(vec) * 10  # scale
+                if len(vec) < self.dimension:
+                    vec = np.pad(vec, (0, self.dimension - len(vec)))
+                embeddings.append(vec)
+            return np.array(embeddings, dtype=np.float32)
+        else:
+            response = self.client.embeddings.create(
+                model=self.embedding_model,
+                input=texts
+            )
+            return np.array([d.embedding for d in response.data], dtype=np.float32)
+    
+    def add(self, texts: List[str], metadatas: List[Dict[str, Any]] = None):
+        if not texts:
+            return
+        if metadatas is None:
+            metadatas = [{}] * len(texts)
+        embeddings = self._embed(texts)
+        self.index.add(embeddings)
+        for i, text in enumerate(texts):
+            self.documents.append({
+                "text": text,
+                "metadata": metadatas[i],
+                "embedding_id": self.index.ntotal - len(texts) + i
+            })
+        self._save()
+    
+    def search(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
+        if self.index.ntotal == 0:
+            return []
+        query_embedding = self._embed([query])
+        distances, indices = self.index.search(query_embedding, min(k, self.index.ntotal))
+        results = []
+        for i, idx in enumerate(indices[0]):
+            if idx >= 0 and idx < len(self.documents):
+                doc = self.documents[idx].copy()
+                doc["score"] = float(1.0 / (1.0 + distances[0][i]))
+                results.append(doc)
+        return sorted(results, key=lambda x: x["score"], reverse=True)
+    
+    def _save(self):
+        os.makedirs(os.path.dirname(self.store_path), exist_ok=True)
+        try:
+            faiss.write_index(self.index, self.store_path + ".index")
+            with open(self.store_path + ".docs", "wb") as f:
+                pickle.dump(self.documents, f)
+        except Exception as e:
+            print(f"Failed to save memory: {e}")
+    
+    def _load_if_exists(self):
+        try:
+            if os.path.exists(self.store_path + ".index"):
+                self.index = faiss.read_index(self.store_path + ".index")
+                with open(self.store_path + ".docs", "rb") as f:
+                    self.documents = pickle.load(f)
+        except Exception:
+            self.index = faiss.IndexFlatL2(self.dimension)
+            self.documents = []
+    
+    def clear(self):
+        self.index = faiss.IndexFlatL2(self.dimension)
+        self.documents = []
+        if os.path.exists(self.store_path + ".index"):
+            os.remove(self.store_path + ".index")
+        if os.path.exists(self.store_path + ".docs"):
+            os.remove(self.store_path + ".docs")
+    
+    def get_context_for_prompt(self, query: str, max_tokens: int = 3000) -> str:
+        results = self.search(query, k=config.MEMORY_K)
+        context_parts = []
+        token_count = 0
+        enc = tiktoken.encoding_for_model("gpt-4")
+        for r in results:
+            snippet = r["text"]
+            tokens = len(enc.encode(snippet))
+            if token_count + tokens > max_tokens:
+                snippet = enc.decode(enc.encode(snippet)[:max_tokens - token_count]) + "..."
+                context_parts.append(f"[Source: {r['metadata'].get('source', 'memory')}] {snippet}")
+                break
+            context_parts.append(f"[Source: {r['metadata'].get('source', 'memory')}] {snippet}")
+            token_count += tokens
+        return "\n\n".join(context_parts)
+# tools/search_tools.py
+import aiohttp
+import asyncio
+from typing import List, Dict, Any
+from models import Source
+from config import config
+import json
+import random
+from datetime import datetime, timedelta
+
+class MockSearchEngine:
+    """Simulated search engine returning realistic-looking results for financial topics."""
+    
+    def __init__(self):
+        self._cache = {}
+        
+    async def search(self, query: str, num_results: int = 10, source_type: str = "web") -> List[Source]:
+        if config.USE_MOCK_SEARCH:
+            await asyncio.sleep(random.uniform(0.5, 1.5))  # simulate network delay
+            return self._generate_mock_results(query, num_results, source_type)
+        else:
+            # Real implementation would use SerpAPI or Google Custom Search
+            return await self._real_search(query, num_results, source_type)
+    
+    def _generate_mock_results(self, query: str, num_results: int, source_type: str) -> List[Source]:
+        results = []
+        domains = {
+            "web": ["reuters.com", "bloomberg.com", "wsj.com", "ft.com", "cnbc.com"],
+            "academic": ["ssrn.com", "jstor.org", "scholar.google.com", "ideas.repec.org"],
+            "policy": ["gov.cn", "csrc.gov.cn", "pbc.gov.cn", "ndrc.gov.cn", "imf.org"]
+        }
+        domain_list = domains.get(source_type, domains["web"])
+        # Use query hash to make results deterministic for same query
+        random.seed(hash(query) % 2**32)
+        for i in range(num_results):
+            domain = random.choice(domain_list)
+            title = f"Analysis and Implications of {query[:50]} - Part {i+1}"
+            url = f"https://{domain}/article/{hash(query+i) % 10000}"
+            snippet = f"This article examines {query} in depth, covering key trends, risks, and opportunities. Published on {(datetime.now() - timedelta(days=random.randint(1, 365))).strftime('%Y-%m-%d')}."
+            relevance = round(random.uniform(0.6, 0.99), 2)
+            results.append(Source(
+                title=title,
+                url=url,
+                snippet=snippet,
+                relevance_score=relevance,
+                date=(datetime.now() - timedelta(days=random.randint(1, 365))).strftime('%Y-%m-%d')
+            ))
+        random.seed()  # reset
+        return results
+    
+    async def _real_search(self, query: str, num_results: int, source_type: str) -> List[Source]:
+        # Placeholder for actual API call
+        async with aiohttp.ClientSession() as session:
+            params = {
+                "q": query,
+                "api_key": config.SERPAPI_KEY,
+                "num": num_results,
+            }
+            async with session.get("https://serpapi.com/search", params=params) as resp:
+                data = await resp.json()
+                results = []
+                for item in data.get("organic_results", []):
+                    results.append(Source(
+                        title=item.get("title", ""),
+                        url=item.get("link", ""),
+                        snippet=item.get("snippet", ""),
+                        relevance_score=0.8,
+                        date=item.get("date")
+                    ))
+                return results
+
+class ResearchTools:
+    def __init__(self):
+        self.search_engine = MockSearchEngine()
+        
+    async def search_literature(self, query: str, num_results: int = 10) -> List[Source]:
+        """Search academic and professional literature."""
+        # Generate multiple query variations
+        variations = [
+            query,
+            f"{query} financial analysis",
+            f"{query} academic research",
+            f"{query} case study"
+        ]
+        tasks = [self.search_engine.search(v, num_results // len(variations) + 1, "academic") for v in variations]
+        results = []
+        for task in asyncio.as_completed(tasks):
+            results.extend(await task)
+        # Deduplicate by URL
+        seen = set()
+        unique_results = []
+        for r in results:
+            if r.url not in seen:
+                seen.add(r.url)
+                unique_results.append(r)
+        # Filter low relevance
+        filtered = [r for r in unique_results if r.relevance_score >= 0.6]
+        filtered.sort(key=lambda x: x.relevance_score, reverse=True)
+        return filtered[:num_results]
+    
+    async def search_policy(self, query: str, jurisdiction: str = "cn") -> List[Source]:
+        """Search policy documents and regulations."""
+        query_with_jurisdiction = f"{query} {jurisdiction} policy regulation"
+        return await self.search_engine.search(query_with_jurisdiction, num_results=10, source_type="policy")
+    
+    async def search_news(self, query: str, days: int = 90) -> List[Source]:
+        """Search recent financial news."""
+        query_with_recency = f"{query} recent developments"
+        return await self.search_engine.search(query_with_recency, num_results=10, source_type="web")
+    
+    async def comprehensive_research(self, topic: str, focus_areas: List[str] = None) -> Dict[str, Any]:
+        """Run comprehensive research across all source types."""
+        tasks = [
+            self.search_literature(topic),
+            self.search_policy(topic),
+            self.search_news(topic)
+        ]
+        if focus_areas:
+            for area in focus_areas:
+                tasks.append(self.search_literature(f"{topic} {area}"))
+                tasks.append(self.search_policy(f"{topic} {area}"))
+        
+        results = await asyncio.gather(*tasks)
+        all_sources = []
+        for source_list in results:
+            all_sources.extend(source_list)
+        
+        # Organize by type
+        literature = [s for s in all_sources if "ssrn" in s.url or "jstor" in s.url or "scholar" in s.url]
+        policy = [s for s in all_sources if "gov" in s.url or "csrc" in s.url]
+        news = [s for s in all_sources if "reuters" in s.url or "bloomberg" in s.url or "wsj" in s.url]
+        
+        return {
+            "literature": literature,
+            "policy": policy,
+            "news": news,
+            "total_sources": len(all_sources)
+        }
+# tools/financial_tools.py
+import asyncio
+import random
+from typing import Dict, Any, List, Optional
+from models import FinancialMetrics, IndustryAnalysis, CreditRiskAssessment
+from datetime import datetime
+import json
+
+class FinancialDataProvider:
+    """Mock financial data provider generating realistic data."""
+    
+    def __init__(self):
+        self._financial_cache = {}
+        self._industry_cache = {}
+    
+    async def get_financials(self, company_name: str, years: List[int] = None) -> List[FinancialMetrics]:
+        if years is None:
+            years = [2020, 2021, 2022, 2023]
+        if config.USE_MOCK_FINANCIAL:
+            await asyncio.sleep(random.uniform(0.3, 1.0))
+            return self._generate_mock_financials(company_name, years)
+        else:
+            # Real API call would go here
+            return await self._fetch_real_financials(company_name, years)
+    
+    def _generate_mock_financials(self, company_name: str, years: List[int]) -> List[FinancialMetrics]:
+        random.seed(hash(company_name) % 2**32)
+        base_revenue = random.uniform(5e9, 50e9)  # 5-50 billion
+        metrics_list = []
+        for year in sorted(years):
+            growth = random.uniform(-0.1, 0.15) if year > years[0] else 0
+            revenue = base_revenue * (1 + growth)
+            net_margin = random.uniform(0.02, 0.15)
+            net_income = revenue * net_margin
+            total_assets = revenue * random.uniform(0.8, 2.0)
+            total_liabilities = total_assets * random.uniform(0.4, 0.85)
+            current_assets = total_assets * random.uniform(0.2, 0.5)
+            current_liabilities = total_liabilities * random.uniform(0.3, 0.6)
+            ebit = net_income / (1 - random.uniform(0.15, 0.3)) + random.uniform(0, 1e8)
+            interest_expense = total_liabilities * random.uniform(0.02, 0.06)
+            
+            metrics = FinancialMetrics(
+                company_name=company_name,
+                fiscal_year=year,
+                revenue=round(revenue, 2),
+                net_income=round(net_income, 2),
+                total_assets=round(total_assets, 2),
+                total_liabilities=round(total_liabilities, 2),
+                current_ratio=round(current_assets / current_liabilities, 2) if current_liabilities > 0 else 1.5,
+                debt_to_equity=round(total_liabilities / (total_assets - total_liabilities), 2) if (total_assets - total_liabilities) > 0 else 2.0,
+                interest_coverage=round(ebit / interest_expense, 2) if interest_expense > 0 else 10.0,
+                free_cash_flow=round(ebit * (1 - 0.25) * 0.7, 2)
+            )
+            metrics_list.append(metrics)
+            base_revenue = revenue  # next year starts from this revenue
+        random.seed()
+        return metrics_list
+    
+    async def _fetch_real_financials(self, company_name: str, years: List[int]) -> List[FinancialMetrics]:
+        # Placeholder for real financial data API
+        pass
+    
+    def calculate_altman_z(self, metrics: FinancialMetrics) -> Dict[str, float]:
+        """Calculate Altman Z''-score for emerging markets (adjusted model)."""
+        # Z'' = 6.56*(X1) + 3.26*(X2) + 6.72*(X3) + 1.05*(X4)
+        # X1 = working capital / total assets
+        # X2 = retained earnings / total assets (approximate with net_income/assets)
+        # X3 = EBIT / total assets
+        # X4 = book value of equity / total liabilities
+        working_capital = metrics.current_ratio * 1e9  # rough, using ratio
+        # Better: use actual values from metrics if available
+        total_assets = metrics.total_assets
+        total_liabilities = metrics.total_liabilities
+        equity = total_assets - total_liabilities if total_assets > total_liabilities else 1e6
+        x1 = (metrics.current_ratio * total_liabilities * 0.3) / total_assets  # estimate WC
+        x2 = metrics.net_income / total_assets  # simplified retained earnings
+        x3 = (metrics.net_income / (1 - 0.2) + 1e8) / total_assets  # rough EBIT
+        x4 = equity / total_liabilities if total_liabilities > 0 else 2.0
+        
+        z_score = 6.56 * x1 + 3.26 * x2 + 6.72 * x3 + 1.05 * x4
+        # Probability of default mapping (simplified)
+        if z_score > 2.6:
+            pd = 0.01
+        elif z_score > 1.1:
+            pd = 0.05 + (2.6 - z_score) * 0.1
+        else:
+            pd = 0.3 + (1.1 - z_score) * 0.2
+        pd = min(pd, 0.99)
+        return {"altman_z_score": round(z_score, 2), "probability_of_default": round(pd, 4)}
+    
+    async def analyze_industry(self, company_name: str) -> IndustryAnalysis:
+        if config.USE_MOCK_FINANCIAL:
+            await asyncio.sleep(0.5)
+            random.seed(hash(company_name) % 2**32)
+            industries = ["Real Estate", "Technology", "Manufacturing", "Energy", "Financial Services"]
+            industry = random.choice(industries)
+            analysis = IndustryAnalysis(
+                industry=industry,
+                growth_rate=round(random.uniform(-0.05, 0.15), 3),
+                competitive_landscape=f"The {industry} industry is characterized by {'high' if random.random()>0.5 else 'moderate'} competition among major players.",
+                regulatory_environment=f"Recent regulations in {industry} have focused on {random.choice(['risk management', 'capital adequacy', 'environmental compliance', 'data privacy'])}.",
+                swot={
+                    "strengths": "Strong market position, diversified revenue streams",
+                    "weaknesses": "High leverage, sensitivity to economic cycles",
+                    "opportunities": "Expansion into emerging markets, digital transformation",
+                    "threats": "Regulatory changes, increasing competition"
+                },
+                peers_comparison=[
+                    {"peer": f"Peer_{i}", "revenue_growth": f"{random.uniform(-0.05,0.2):.1%}", "net_margin": f"{random.uniform(0.03,0.2):.1%}"} 
+                    for i in range(3)
+                ]
+            )
+            random.seed()
+            return analysis
+        # Real implementation
+        pass
+    
+    async def credit_risk_assessment(self, company_name: str, bond_details: Dict[str, Any] = None) -> CreditRiskAssessment:
+        """Comprehensive credit risk assessment using multiple models."""
+        # Get latest financials
+        financials = await self.get_financials(company_name, [2023])
+        if not financials:
+            financials = [FinancialMetrics(company_name=company_name, fiscal_year=2023, revenue=1e10, net_income=5e8,
+                                          total_assets=2e10, total_liabilities=1.2e10, current_ratio=1.5,
+                                          debt_to_equity=1.5, interest_coverage=3.0, free_cash_flow=2e8)]
+        latest = financials[-1]
+        z_result = self.calculate_altman_z(latest)
+        
+        # Early warning signals
+        warnings = []
+        if latest.debt_to_equity > 2.0:
+            warnings.append("High leverage ratio (>2.0)")
+        if latest.interest_coverage < 2.5:
+            warnings.append("Low interest coverage (<2.5)")
+        if latest.current_ratio < 1.0:
+            warnings.append("Current ratio below 1.0")
+        if z_result["altman_z_score"] < 1.8:
+            warnings.append("Altman Z-score in distress zone")
+        
+        # Scenario analysis
+        scenarios = {
+            "base_case": {"default_probability": z_result["probability_of_default"], "recovery": 0.4},
+            "adverse": {"default_probability": min(z_result["probability_of_default"] * 2, 0.95), "recovery": 0.25},
+            "severe": {"default_probability": min(z_result["probability_of_default"] * 4, 0.99), "recovery": 0.1}
+        }
+        
+        rating = "AAA" if z_result["probability_of_default"] < 0.02 else \
+                 "BBB" if z_result["probability_of_default"] < 0.1 else \
+                 "BB" if z_result["probability_of_default"] < 0.2 else "CCC"
+        
+        return CreditRiskAssessment(
+            bond_issuer=company_name,
+            credit_rating=rating,
+            default_probability=z_result["probability_of_default"],
+            recovery_rate=0.4,
+            key_risk_factors=warnings if warnings else ["No major immediate risk factors"],
+            early_warning_signals=warnings,
+            scenario_analysis=scenarios
+        )
+# tools/writing_tools.py
+import asyncio
+import re
+from typing import Dict, Any, List, Tuple
+from models import Source
+from datetime import datetime
+
+class WritingAssistant:
+    def __init__(self):
+        self.consistency_issues_memory = []
+    
+    async def generate_section(self, title: str, content_instructions: str, context: str, 
+                               model_output_func=None) -> str:
+        """Generate a report section. model_output_func is an async function that calls LLM."""
+        if model_output_func is None:
+            # Mock generation
+            await asyncio.sleep(0.8)
+            return f"## {title}\n\nThis section covers {content_instructions}. Based on the provided context, we analyze the key aspects and present findings in a structured manner. The implications are significant for stakeholders.\n\n(Detailed analysis would be generated by the LLM based on context and instructions.)"
+        else:
+            prompt = f"""Write a complete section titled "{title}" for a financial research report.
+Instructions: {content_instructions}
+Context from research and analysis: {context}
+Write in a professional, academic tone with proper structure. Include subsections if needed."""
+            return await model_output_func(prompt)
+    
+    async def check_consistency(self, section_a: str, section_b: str, checker_func=None) -> List[Dict[str, Any]]:
+        """Check logical consistency between two sections."""
+        # Simple rule-based checks plus LLM call
+        issues = []
+        
+        # Rule 1: Check for contradictory numbers
+        numbers_a = re.findall(r'\b\d+(?:\.\d+)?%?\b', section_a)
+        numbers_b = re.findall(r'\b\d+(?:\.\d+)?%?\b', section_b)
+        
+        # Rule 2: Check for contradictory statements (simplified keyword matching)
+        positive_words = ["increase", "growth", "improve", "positive", "upward", "strong"]
+        negative_words = ["decrease", "decline", "deteriorate", "negative", "downward", "weak"]
+        
+        a_pos = sum(w in section_a.lower() for w in positive_words)
+        a_neg = sum(w in section_a.lower() for w in negative_words)
+        b_pos = sum(w in section_b.lower() for w in positive_words)
+        b_neg = sum(w in section_b.lower() for w in negative_words)
+        
+        if (a_pos > a_neg and b_neg > b_pos) or (a_neg > a_pos and b_pos > b_neg):
+            issues.append({
+                "type": "sentiment_contradiction",
+                "severity": "medium",
+                "description": f"Section A has {'positive' if a_pos>a_neg else 'negative'} sentiment while Section B has opposite.",
+                "fix_suggestion": "Verify and align the directional conclusions."
+            })
+        
+        # If checker_func is provided (LLM-based), use it
+        if checker_func:
+            prompt = f"""Check consistency between these two report sections:
+
+Section A:
+{section_a[:2000]}
+
+Section B:
+{section_b[:2000]}
+
+Identify any logical inconsistencies, contradictory data, or unsupported transitions."""
+            llm_feedback = await checker_func(prompt)
+            # Parse LLM feedback into structured issues
+            issues.append({
+                "type": "llm_check",
+                "severity": "low",
+                "description": llm_feedback[:300],
+                "fix_suggestion": "See LLM feedback"
+            })
+        
+        self.consistency_issues_memory.extend(issues)
+        return issues
+    
+    def format_references(self, sources: List[Source]) -> List[str]:
+        """Format source list into APA style references."""
+        references = []
+        for i, src in enumerate(sources):
+            date_str = src.date if src.date else "n.d."
+            ref = f"{src.title}. ({date_str}). Retrieved from {src.url}"
+            references.append(ref)
+        return references
+    
+    def check_style_academic(self, text: str) -> Dict[str, Any]:
+        """Check for academic writing style issues."""
+        issues = []
+        # Check for first person
+        if re.search(r'\b(I|we|our|my)\b', text, re.IGNORECASE):
+            issues.append("Avoid first-person pronouns in academic writing.")
+        # Check for contractions
+        if re.search(r"\b(don't|can't|won't|it's|that's)\b", text):
+            issues.append("Avoid contractions in formal writing.")
+        # Check for vague terms
+        vague = ["very", "really", "quite", "huge", "big"]
+        found = [w for w in vague if re.search(rf'\b{w}\b', text, re.IGNORECASE)]
+        if found:
+            issues.append(f"Consider replacing vague terms: {', '.join(found)}")
+        
+        # Check paragraph length
+        paragraphs = text.split('\n\n')
+        long_paras = [i for i, p in enumerate(paragraphs) if len(p.split()) > 200]
+        if long_paras:
+            issues.append(f"Paragraphs {long_paras} exceed 200 words, consider breaking them.")
+        
+        return {
+            "issues_found": len(issues),
+            "issues": issues,
+            "overall_score": max(0, 100 - len(issues) * 15)
+        }
+    
+    async def comprehensive_review(self, full_draft: Dict[str, str], checker_func=None) -> Dict[str, Any]:
+        """Run full consistency and quality check on entire draft."""
+        sections = list(full_draft.keys())
+        consistency_matrix = {}
+        for i in range(len(sections)-1):
+            sec_a = full_draft[sections[i]]
+            sec_b = full_draft[sections[i+1]]
+            issues = await self.check_consistency(sec_a, sec_b, checker_func)
+            consistency_matrix[f"{sections[i]} vs {sections[i+1]}"] = issues
+        
+        style_issues = {}
+        for sec_name, content in full_draft.items():
+            style_issues[sec_name] = self.check_style_academic(content)
+        
+        return {
+            "consistency_matrix": consistency_matrix,
+            "style_issues": style_issues,
+            "total_issues": sum(len(v) for v in consistency_matrix.values()) + \
+                           sum(s["issues_found"] for s in style_issues.values())
+        }
+# agents/base.py
+from abc import ABC, abstractmethod
+from typing import Dict, Any, List, Optional
+import asyncio
+import json
+from openai import OpenAI
+from config import config
+from memory.vector_store import LongTermMemory
+from models import Task, TaskStatus
+import tiktoken
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+class BaseAgent(ABC):
+    def __init__(self, name: str, role: str, model: str, system_prompt: str, 
+                 memory: Optional[LongTermMemory] = None):
+        self.name = name
+        self.role = role
+        self.model = model
+        self.system_prompt = system_prompt
+        self.memory = memory or LongTermMemory()
+        self.client = OpenAI(api_key=config.OPENAI_API_KEY)
+        self.tokenizer = tiktoken.encoding_for_model(model)
+    
+    @abstractmethod
+    async def execute_task(self, task: Task) -> Task:
+        """Execute a task and return updated task with results."""
+        pass
+    
+    @retry(
+        stop=stop_after_attempt(config.RETRY_COUNT),
+        wait=wait_exponential(multiplier=1, min=config.RETRY_DELAY, max=60),
+        retry=retry_if_exception_type((Exception,))
+    )
+    async def call_llm(self, messages: List[Dict[str, str]], max_tokens: int = 4000, 
+                       temperature: float = None) -> str:
+        """Call OpenAI API with retry logic."""
+        if temperature is None:
+            temperature = config.TEMPERATURE
+        try:
+            # Mock mode: return structured response based on system prompt
+            if config.USE_MOCK_SEARCH or not config.OPENAI_API_KEY.startswith("sk-"):
+                return await self._mock_llm_response(messages)
+            
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                seed=42
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            print(f"LLM call failed: {e}, retrying...")
+            raise
+    
+    async def _mock_llm_response(self, messages: List[Dict[str, str]]) -> str:
+        """Generate a reasonable mock response based on the conversation."""
+        # Extract task from user message
+        user_content = ""
+        for m in reversed(messages):
+            if m["role"] == "user":
+                user_content = m["content"]
+                break
+        await asyncio.sleep(0.5)  # simulate delay
+        
+        if "research" in self.role.lower():
+            return json.dumps({
+                "summary": f"Research findings for topic: {user_content[:100]}...",
+                "key_points": [
+                    "Market size estimated at $X billion with Y% CAGR",
+                    "Regulatory environment becoming more stringent",
+                    "Key players include A, B, C with combined market share of Z%",
+                    "Risk factors: liquidity, geopolitical tensions, commodity prices"
+                ],
+                "sources_count": 15,
+                "literature_review": "Extensive academic literature supports these findings."
+            })
+        elif "analysis" in self.role.lower():
+            return json.dumps({
+                "financial_health": "Moderate",
+                "altman_z_score": 2.35,
+                "default_probability": 0.08,
+                "industry_outlook": "Stable with growth opportunities",
+                "recommendation": "Hold/Neutral"
+            })
+        elif "writing" in self.role.lower():
+            return f"# Report\n\n## Executive Summary\n\nBased on comprehensive analysis, we find that {user_content[:80]}...\n\nThe evidence suggests a cautious outlook.\n\n(Full report would be generated here)"
+        elif "orchestrator" in self.role.lower():
+            # Return task decomposition
+            return json.dumps([
+                {"agent_role": "research", "description": "Gather literature on topic", "dependencies": [], "input_data": {}},
+                {"agent_role": "research", "description": "Search policy documents", "dependencies": [], "input_data": {}},
+                {"agent_role": "analysis", "description": "Analyze financials of target company", "dependencies": [0], "input_data": {"company": "example"}},
+                {"agent_role": "analysis", "description": "Conduct industry analysis", "dependencies": [1], "input_data": {}},
+                {"agent_role": "writing", "description": "Draft report combining research and analysis", "dependencies": [2,3], "input_data": {}}
+            ])
+        else:
+            return "{}"
+    
+    def update_memory(self, content: str, metadata: Dict[str, Any] = None):
+        """Store interaction in long-term memory."""
+        self.memory.add([content], [metadata or {"role": self.role, "timestamp": str(asyncio.get_event_loop().time())}])
+    
+    def retrieve_context(self, query: str, max_tokens: int = 2000) -> str:
+        return self.memory.get_context_for_prompt(query, max_tokens)
+# agents/research_agent.py
+from agents.base import BaseAgent
+from tools.search_tools import ResearchTools
+from models import Task, TaskStatus, ResearchResult, Source
+from prompts import SYSTEM_PROMPTS, USER_PROMPT_TEMPLATES
+from datetime import datetime
+import json
+import asyncio
+from typing import List, Dict, Any
+
+class ResearchAgent(BaseAgent):
+    def __init__(self, memory=None):
+        super().__init__(
+            name="ResearchAgent",
+            role="research",
+            model=config.LLM_MODEL_RESEARCH,
+            system_prompt=SYSTEM_PROMPTS["research"],
+            memory=memory
+        )
+        self.tools = ResearchTools()
+    
+    async def execute_task(self, task: Task) -> Task:
+        task.status = TaskStatus.IN_PROGRESS
+        task.updated_at = datetime.now()
+        try:
+            topic = task.input_data.get("topic", task.description)
+            focus_areas = task.input_data.get("focus_areas", [])
+            context = task.input_data.get("context", "")
+            
+            # Step 1: Generate subtopics for comprehensive search
+            subtopic_prompt = SYSTEM_PROMPTS["subtopic_generator"].replace("{topic}", topic)
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": f"Generate subtopics for: {topic}"}
+            ]
+            subtopics_response = await self.call_llm(messages, max_tokens=500)
+            try:
+                subtopics = json.loads(subtopics_response)
+            except:
+                subtopics = [topic]
+            
+            # Step 2: Conduct parallel searches across subtopics
+            all_results = {}
+            literature_sources = []
+            policy_sources = []
+            news_sources = []
+            
+            # Create search tasks
+            search_tasks = []
+            for sub in subtopics[:5]:  # Limit to 5 to control cost
+                search_tasks.append(self.tools.search_literature(sub))
+                search_tasks.append(self.tools.search_policy(sub))
+                search_tasks.append(self.tools.search_news(sub))
+            
+            # Also search main topic
+            search_tasks.append(self.tools.comprehensive_research(topic, focus_areas))
+            
+            # Execute in parallel with concurrency limit
+            chunk_size = 5
+            for i in range(0, len(search_tasks), chunk_size):
+                batch = search_tasks[i:i+chunk_size]
+                batch_results = await asyncio.gather(*batch, return_exceptions=True)
+                for result in batch_results:
+                    if isinstance(result, dict):
+                        literature_sources.extend(result.get("literature", []))
+                        policy_sources.extend(result.get("policy", []))
+                        news_sources.extend(result.get("news", []))
+                    elif isinstance(result, list):
+                        # single search results, categorize by URL pattern
+                        for src in result:
+                            if "ssrn" in src.url or "jstor" in src.url:
+                                literature_sources.append(src)
+                            elif "gov" in src.url or "csrc" in src.url:
+                                policy_sources.append(src)
+                            else:
+                                news_sources.append(src)
+            
+            # Deduplicate and sort by relevance
+            def dedup_sources(sources):
+                seen = set()
+                unique = []
+                for s in sorted(sources, key=lambda x: x.relevance_score, reverse=True):
+                    if s.url not in seen:
+                        seen.add(s.url)
+                        unique.append(s)
+                return unique[:15]
+            
+            literature_sources = dedup_sources(literature_sources)
+            policy_sources = dedup_sources(policy_sources)
+            news_sources = dedup_sources(news_sources)
+            all_sources = literature_sources + policy_sources + news_sources
+            
+            # Step 3: Synthesize findings using LLM
+            sources_text = "\n".join([f"- {s.title}: {s.snippet}" for s in all_sources[:20]])
+            synthesis_prompt = USER_PROMPT_TEMPLATES["research_task"].format(
+                topic=topic,
+                context=context + "\n" + self.retrieve_context(topic),
+                focus_areas=", ".join(focus_areas) if focus_areas else "general"
+            )
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": f"Based on these sources:\n{sources_text}\n\n{synthesis_prompt}"}
+            ]
+            synthesis = await self.call_llm(messages, max_tokens=config.MAX_TOKENS_RESEARCH)
+            
+            # Step 4: Extract key findings
+            key_findings_prompt = f"Extract 5-7 key findings as bullet points from this synthesis:\n{synthesis[:2000]}"
+            messages = [
+                {"role": "system", "content": "Extract key findings in JSON list."},
+                {"role": "user", "content": key_findings_prompt}
+            ]
+            key_findings_raw = await self.call_llm(messages, max_tokens=500)
+            try:
+                key_findings = json.loads(key_findings_raw)
+            except:
+                key_findings = ["Finding extracted from research."]
+            
+            result = ResearchResult(
+                topic=topic,
+                sources=all_sources,
+                key_findings=str(key_findings),
+                policy_documents=policy_sources,
+                raw_notes=synthesis
+            )
+            
+            task.output_data = {
+                "research_result": result.dict(),
+                "sources_count": len(all_sources),
+                "literature_count": len(literature_sources),
+                "policy_count": len(policy_sources),
+                "news_count": len(news_sources)
+            }
+            task.status = TaskStatus.COMPLETED
+            
+            # Update memory
+            self.update_memory(f"Research on {topic}: {result.key_findings}", 
+                               {"task_id": task.id, "sources": len(all_sources)})
+            
+        except Exception as e:
+            task.status = TaskStatus.FAILED
+            task.error_message = str(e)
+        
+        task.updated_at = datetime.now()
+        return task
+# agents/analysis_agent.py
+from agents.base import BaseAgent
+from tools.financial_tools import FinancialDataProvider
+from models import Task, TaskStatus, AnalysisResult, FinancialMetrics, IndustryAnalysis, CreditRiskAssessment
+from prompts import SYSTEM_PROMPTS, USER_PROMPT_TEMPLATES
+from datetime import datetime
+import json
+import asyncio
+
+class AnalysisAgent(BaseAgent):
+    def __init__(self, memory=None):
+        super().__init__(
+            name="AnalysisAgent",
+            role="analysis",
+            model=config.LLM_MODEL_ANALYSIS,
+            system_prompt=SYSTEM_PROMPTS["analysis"],
+            memory=memory
+        )
+        self.data_provider = FinancialDataProvider()
+    
+    async def execute_task(self, task: Task) -> Task:
+        task.status = TaskStatus.IN_PROGRESS
+        task.updated_at = datetime.now()
+        try:
+            company_name = task.input_data.get("company_name", "Unknown Corp")
+            analysis_type = task.input_data.get("analysis_type", "comprehensive")
+            years = task.input_data.get("years", [2020, 2021, 2022, 2023])
+            requirements = task.input_data.get("requirements", "")
+            
+            # Step 1: Retrieve financial data
+            financials = await self.data_provider.get_financials(company_name, years)
+            
+            # Step 2: Calculate risk metrics
+            risk_results = []
+            for metric in financials:
+                risk = self.data_provider.calculate_altman_z(metric)
+                metric.altman_z_score = risk["altman_z_score"]
+                metric.probability_of_default = risk["probability_of_default"]
+                risk_results.append(risk)
+            
+            # Step 3: Get industry analysis
+            industry_analysis = await self.data_provider.analyze_industry(company_name)
+            
+            # Step 4: Credit risk assessment
+            credit_risk = await self.data_provider.credit_risk_assessment(company_name)
+            
+            # Step 5: Synthesize analysis using LLM
+            latest_metrics = financials[-1] if financials else None
+            analysis_context = {
+                "financials": [m.dict() for m in financials],
+                "industry": industry_analysis.dict(),
+                "credit_risk": credit_risk.dict()
+            }
+            
+            synthesis_prompt = USER_PROMPT_TEMPLATES["analysis_task"].format(
+                company_name=company_name,
+                analysis_type=analysis_type,
+                years=years,
+                requirements=requirements
+            )
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": f"Data:\n{json.dumps(analysis_context, indent=2)}\n\nTask: {synthesis_prompt}"}
+            ]
+            synthesis = await self.call_llm(messages, max_tokens=config.MAX_TOKENS_ANALYSIS)
+            
+            # Build structured result
+            result = AnalysisResult(
+                company_name=company_name,
+                metrics=latest_metrics,
+                industry_analysis=industry_analysis,
+                credit_risk=credit_risk,
+                summary=synthesis
+            )
+            
+            task.output_data = {
+                "analysis_result": result.dict(),
+                "financial_years_analyzed": len(financials),
+                "altman_z_latest": latest_metrics.altman_z_score if latest_metrics else None,
+                "credit_rating": credit_risk.credit_rating
+            }
+            task.status = TaskStatus.COMPLETED
+            
+            self.update_memory(f"Analysis of {company_name}: Z={latest_metrics.altman_z_score}, Rating={credit_risk.credit_rating}", 
+                               {"task_id": task.id})
+            
+        except Exception as e:
+            task.status = TaskStatus.FAILED
+            task.error_message = str(e)
+        
+        task.updated_at = datetime.now()
+        return task
+# agents/writing_agent.py
+from agents.base import BaseAgent
+from tools.writing_tools import WritingAssistant
+from models import Task, TaskStatus, WritingDraft, Source
+from prompts import SYSTEM_PROMPTS, USER_PROMPT_TEMPLATES
+from datetime import datetime
+import json
+import asyncio
+from typing import Dict, Any, List
+
+class WritingAgent(BaseAgent):
+    def __init__(self, memory=None):
+        super().__init__(
+            name="WritingAgent",
+            role="writing",
+            model=config.LLM_MODEL_WRITING,
+            system_prompt=SYSTEM_PROMPTS["writing"],
+            memory=memory
+        )
+        self.assistant = WritingAssistant()
+    
+    async def execute_task(self, task: Task) -> Task:
+        task.status = TaskStatus.IN_PROGRESS
+        task.updated_at = datetime.now()
+        try:
+            topic = task.input_data.get("topic", "Financial Research Report")
+            audience = task.input_data.get("audience", "academic")
+            style = task.input_data.get("style", "APA")
+            research_summary = task.input_data.get("research_summary", "")
+            analysis_summary = task.input_data.get("analysis_summary", "")
+            required_sections = task.input_data.get("sections", [
+                "Abstract", "Introduction", "Literature Review", 
+                "Methodology", "Analysis", "Discussion", "Conclusion", "References"
+            ])
+            
+            # Build context from research and analysis
+            context = f"Research Findings:\n{research_summary}\n\nAnalysis Results:\n{analysis_summary}"
+            context += "\n" + self.retrieve_context(topic)
+            
+            # Step 1: Generate outline and abstract
+            outline_prompt = f"Create a detailed outline for a report on: {topic}. Required sections: {required_sections}"
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": outline_prompt}
+            ]
+            outline = await self.call_llm(messages, max_tokens=1000)
+            
+            # Step 2: Generate each section sequentially (with context from previous sections)
+            sections_content = {}
+            previous_sections_context = ""
+            
+            for section in required_sections:
+                section_instructions = self._get_section_instructions(section, topic)
+                section_prompt = f"""Write the '{section}' section of a report on '{topic}'.
+Instructions: {section_instructions}
+Context so far: {previous_sections_context}
+Research: {research_summary[:2000]}
+Analysis: {analysis_summary[:2000]}
+
+Write comprehensive, well-structured content for this section."""
+                messages = [
+                    {"role": "system", "content": self.system_prompt},
+                    {"role": "user", "content": section_prompt}
+                ]
+                content = await self.call_llm(messages, max_tokens=config.MAX_TOKENS_WRITING // len(required_sections))
+                sections_content[section] = content
+                previous_sections_context += f"\n{section}:\n{content[:1000]}...\n"
+            
+            # Step 3: Run consistency checks between sections
+            consistency_results = {}
+            sections_list = list(sections_content.keys())
+            for i in range(len(sections_list)-1):
+                sec_a = sections_list[i]
+                sec_b = sections_list[i+1]
+                issues = await self.assistant.check_consistency(
+                    sections_content[sec_a], 
+                    sections_content[sec_b],
+                    lambda prompt: self.call_llm([
+                        {"role": "system", "content": SYSTEM_PROMPTS["consistency_checker"]},
+                        {"role": "user", "content": prompt}
+                    ], max_tokens=500)
+                )
+                consistency_results[f"{sec_a}->{sec_b}"] = issues
+                if issues:
+                    # Attempt to fix issues by regenerating the later section with feedback
+                    issues_text = "\n".join([f"- {i.get('description', '')}" for i in issues])
+                    fix_prompt = f"""Revise the '{sec_b}' section to address these consistency issues with the previous section '{sec_a}':
+Issues: {issues_text}
+
+Original {sec_b}:
+{sections_content[sec_b][:2000]}
+
+Please provide the revised {sec_b} section that resolves these issues."""
+                    messages = [
+                        {"role": "system", "content": self.system_prompt},
+                        {"role": "user", "content": fix_prompt}
+                    ]
+                    revised = await self.call_llm(messages, max_tokens=config.MAX_TOKENS_WRITING // len(required_sections))
+                    sections_content[sec_b] = revised
+            
+            # Step 4: Format references from sources
+            sources_raw = task.input_data.get("sources", [])
+            sources = [Source(**s) if isinstance(s, dict) else s for s in sources_raw]
+            references = self.assistant.format_references(sources)
+            
+            # Step 5: Style check
+            style_issues = {}
+            for sec, content in sections_content.items():
+                style_issues[sec] = self.assistant.check_style_academic(content)
+            
+            # Compile final draft
+            full_text = "\n\n".join([f"# {topic}\n\n"] + 
+                                    [f"## {sec}\n{content}" for sec, content in sections_content.items()] +
+                                    ["\n## References\n" + "\n".join(f"- {r}" for r in references)])
+            
+            draft = WritingDraft(
+                title=topic,
+                abstract=sections_content.get("Abstract", ""),
+                sections=sections_content,
+                references=references,
+                logic_checks=[
+                    {"check": k, "issues": v} for k, v in consistency_results.items()
+                ],
+                word_count=len(full_text.split())
+            )
+            
+            task.output_data = {
+                "draft": draft.dict(),
+                "full_text": full_text,
+                "consistency_issues_count": sum(len(v) for v in consistency_results.values()),
+                "style_issues_count": sum(len(s["issues"]) for s in style_issues.values())
+            }
+            task.status = TaskStatus.COMPLETED
+            
+            self.update_memory(f"Report drafted: {topic}, sections: {len(sections_content)}, words: {draft.word_count}", 
+                               {"task_id": task.id})
+            
+        except Exception as e:
+            task.status = TaskStatus.FAILED
+            task.error_message = str(e)
+        
+        task.updated_at = datetime.now()
+        return task
+    
+    def _get_section_instructions(self, section: str, topic: str) -> str:
+        instructions = {
+            "Abstract": "Summarize the entire report in 200-300 words, including objectives, methods, key findings, and implications.",
+            "Introduction": "Introduce the topic, state the research question, significance, and structure of the paper.",
+            "Literature Review": "Review relevant academic literature, identify gaps, and position your research.",
+            "Methodology": "Describe the research approach, data sources, analytical methods (e.g., Altman Z-score, industry analysis).",
+            "Analysis": "Present and interpret the results of financial analysis, credit risk, and industry evaluation.",
+            "Discussion": "Discuss implications of findings, compare with literature, address limitations.",
+            "Conclusion": "Summarize key conclusions, recommendations, and future research directions.",
+            "References": "List all cited sources in appropriate style."
+        }
+        return instructions.get(section, f"Write the {section} section comprehensively.")
+# orchestrator.py
+from models import Task, TaskStatus, ResearchProject, AgentRole
+from agents.research_agent import ResearchAgent
+from agents.analysis_agent import AnalysisAgent
+from agents.writing_agent import WritingAgent
+from memory.vector_store import LongTermMemory
+from prompts import SYSTEM_PROMPTS
+from config import config
+import json
+import asyncio
+from datetime import datetime
+from typing import Dict, Any, List, Optional
+import uuid
+
+class Orchestrator:
+    def __init__(self):
+        self.memory = LongTermMemory()
+        self.research_agent = ResearchAgent(memory=self.memory)
+        self.analysis_agent = AnalysisAgent(memory=self.memory)
+        self.writing_agent = WritingAgent(memory=self.memory)
+        self.agent_map = {
+            AgentRole.RESEARCH: self.research_agent,
+            AgentRole.ANALYSIS: self.analysis_agent,
+            AgentRole.WRITING: self.writing_agent
+        }
+        # Use base agent's LLM for planning
+        from agents.base import BaseAgent
+        self.planner = BaseAgent(
+            name="Planner",
+            role="orchestrator",
+            model=config.LLM_MODEL_ORCHESTRATOR,
+            system_prompt=SYSTEM_PROMPTS["orchestrator"],
+            memory=self.memory
+        )
+    
+    async def plan_project(self, topic: str, goal: str, additional_context: Dict[str, Any] = None) -> List[Task]:
+        """Use LLM to decompose research goal into a task DAG."""
+        prompt = f"""Research Goal: {goal}
+Topic: {topic}
+Additional context: {json.dumps(additional_context) if additional_context else 'None'}
+
+Create a detailed task plan using the three agents. Output a JSON array of tasks with:
+- agent_role: "research"/"analysis"/"writing"
+- description: detailed what to do
+- dependencies: list of task indices (0-based) that must complete first
+- input_data: any specific parameters needed
+
+Ensure at least one research task, one analysis task, and a final writing task.
+The writing task should depend on all previous tasks."""
+        
+        messages = [
+            {"role": "system", "content": self.planner.system_prompt},
+            {"role": "user", "content": prompt}
+        ]
+        plan_text = await self.planner.call_llm(messages, max_tokens=2000)
+        
+        try:
+            plan_data = json.loads(plan_text)
+        except json.JSONDecodeError:
+            # Try to extract JSON from text
+            import re
+            match = re.search(r'\[.*\]', plan_text, re.DOTALL)
+            if match:
+                plan_data = json.loads(match.group())
+            else:
+                # Fallback plan
+                plan_data = [
+                    {"agent_role": "research", "description": f"Research literature and policy on {topic}", "dependencies": [], "input_data": {"topic": topic, "focus_areas": ["market", "regulation"]}},
+                    {"agent_role": "analysis", "description": f"Analyze financials of target company related to {topic}", "dependencies": [0], "input_data": {"company_name": additional_context.get("company", "Example Corp")}},
+                    {"agent_role": "writing", "description": f"Write report on {topic}", "dependencies": [0, 1], "input_data": {"topic": topic}}
+                ]
+        
+        tasks = []
+        for i, t in enumerate(plan_data):
+            task = Task(
+                description=t.get("description", f"Task {i}"),
+                agent_role=AgentRole(t.get("agent_role", "research")),
+                input_data=t.get("input_data", {}),
+                dependencies=[str(dep) for dep in t.get("dependencies", [])]  # will be mapped to task IDs
+            )
+            tasks.append(task)
+        
+        # Map dependencies to task IDs
+        for task in tasks:
+            mapped_deps = []
+            for dep_index in task.dependencies:
+                if dep_index.isdigit() and int(dep_index) < len(tasks):
+                    mapped_deps.append(tasks[int(dep_index)].id)
+                else:
+                    # If already a UUID-like string, keep
+                    mapped_deps.append(dep_index)
+            task.dependencies = mapped_deps
+        
+        return tasks
+    
+    async def execute_project(self, project: ResearchProject) -> ResearchProject:
+        """Execute all tasks in dependency order with parallel execution where possible."""
+        project.status = TaskStatus.IN_PROGRESS
+        task_map = {t.id: t for t in project.tasks}
+        completed_tasks = set()
+        
+        while len(completed_tasks) < len(project.tasks):
+            # Find tasks whose dependencies are all completed
+            ready_tasks = []
+            for task in project.tasks:
+                if task.id in completed_tasks or task.status == TaskStatus.IN_PROGRESS:
+                    continue
+                if all(dep in completed_tasks for dep in task.dependencies):
+                    ready_tasks.append(task)
+            
+            if not ready_tasks:
+                # Check for deadlock (should not happen if DAG is valid)
+                pending = [t for t in project.tasks if t.id not in completed_tasks and t.status != TaskStatus.IN_PROGRESS]
+                if pending and all(any(dep not in completed_tasks for dep in t.dependencies) for t in pending):
+                    print("Warning: Possible dependency deadlock, forcing execution.")
+                    ready_tasks = pending[:1]  # Force one to break deadlock
+            
+            # Execute ready tasks concurrently (up to 3 at a time)
+            async def execute_task(task):
+                agent = self.agent_map[task.agent_role]
+                # Prepare input data with results from dependencies
+                enriched_input = dict(task.input_data)
+                for dep_id in task.dependencies:
+                    dep_task = task_map[dep_id]
+                    if dep_task.status == TaskStatus.COMPLETED:
+                        # Pass relevant output to next task
+                        if dep_task.agent_role == AgentRole.RESEARCH:
+                            enriched_input["research_summary"] = dep_task.output_data.get("research_result", {}).get("key_findings", "")
+                            enriched_input["sources"] = dep_task.output_data.get("research_result", {}).get("sources", [])
+                        elif dep_task.agent_role == AgentRole.ANALYSIS:
+                            enriched_input["analysis_summary"] = dep_task.output_data.get("analysis_result", {}).get("summary", "")
+                            enriched_input["company_name"] = dep_task.output_data.get("analysis_result", {}).get("company_name", "")
+                        # Add any other relevant data
+                        enriched_input[f"dep_{dep_id}_output"] = dep_task.output_data
+                task.input_data = enriched_input
+                return await agent.execute_task(task)
+            
+            # Run batch
+            batch = ready_tasks[:3]  # max parallelism
+            results = await asyncio.gather(*[execute_task(t) for t in batch], return_exceptions=True)
+            
+            for i, result in enumerate(results):
+                if isinstance(result, Exception):
+                    batch[i].status = TaskStatus.FAILED
+                    batch[i].error_message = str(result)
+                else:
+                    # Update task in project
+                    for idx, t in enumerate(project.tasks):
+                        if t.id == batch[i].id:
+                            project.tasks[idx] = result
+                            break
+                completed_tasks.add(batch[i].id)
+        
+        # Check if all tasks completed successfully
+        if all(t.status == TaskStatus.COMPLETED for t in project.tasks):
+            project.status = TaskStatus.COMPLETED
+            # Extract final report from the last writing task
+            writing_tasks = [t for t in project.tasks if t.agent_role == AgentRole.WRITING]
+            if writing_tasks:
+                final = writing_tasks[-1]
+                project.final_report = final.output_data.get("full_text", "Report generation completed.")
+        else:
+            project.status = TaskStatus.FAILED
+        
+        return project
+    
+    async def run_research(self, topic: str, goal: str, context: Dict[str, Any] = None) -> ResearchProject:
+        """High-level method: plan and execute a full research project."""
+        tasks = await self.plan_project(topic, goal, context)
+        project = ResearchProject(
+            topic=topic,
+            research_goal=goal,
+            tasks=tasks
+        )
+        print(f"Project planned with {len(tasks)} tasks.")
+        result = await self.execute_project(project)
+        return result
+# api/routes.py
+from fastapi import APIRouter, HTTPException, BackgroundTasks
+from pydantic import BaseModel, Field
+from typing import Optional, Dict, Any, List
+import uuid
+from orchestrator import Orchestrator
+from models import ResearchProject, TaskStatus
+import asyncio
+
+router = APIRouter()
+orchestrator = Orchestrator()
+# In-memory project store (use DB in production)
+projects = {}
+
+class ResearchRequest(BaseModel):
+    topic: str
+    goal: str
+    context: Optional[Dict[str, Any]] = Field(default_factory=dict)
+
+class ProjectResponse(BaseModel):
+    project_id: str
+    status: str
+    topic: str
+    tasks_count: int
+
+class ProjectDetailResponse(BaseModel):
+    project_id: str
+    topic: str
+    goal: str
+    status: str
+    tasks: List[Dict[str, Any]]
+    final_report: Optional[str] = None
+
+@router.post("/research/start", response_model=ProjectResponse)
+async def start_research(request: ResearchRequest, background_tasks: BackgroundTasks):
+    project_id = str(uuid.uuid4())
+    # Create project placeholder
+    projects[project_id] = {
+        "project": None,
+        "status": "planning"
+    }
+    
+    async def run():
+        try:
+            project = await orchestrator.run_research(request.topic, request.goal, request.context)
+            projects[project_id]["project"] = project
+            projects[project_id]["status"] = "completed" if project.status == TaskStatus.COMPLETED else "failed"
+        except Exception as e:
+            projects[project_id]["status"] = f"error: {str(e)}"
+    
+    background_tasks.add_task(run)
+    return ProjectResponse(
+        project_id=project_id,
+        status="started",
+        topic=request.topic,
+        tasks_count=0
+    )
+
+@router.get("/research/{project_id}/status", response_model=ProjectDetailResponse)
+async def get_project_status(project_id: str):
+    if project_id not in projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    proj_data = projects[project_id]
+    project = proj_data.get("project")
+    if project is None:
+        return ProjectDetailResponse(
+            project_id=project_id,
+            topic="pending",
+            goal="",
+            status=proj_data["status"],
+            tasks=[]
+        )
+    
+    tasks_detail = []
+    for task in project.tasks:
+        tasks_detail.append({
+            "id": task.id,
+            "description": task.description,
+            "agent": task.agent_role.value,
+            "status": task.status.value,
+            "error": task.error_message
+        })
+    
+    return ProjectDetailResponse(
+        project_id=project_id,
+        topic=project.topic,
+        goal=project.research_goal,
+        status=project.status.value,
+        tasks=tasks_detail,
+        final_report=project.final_report
+    )
+
+@router.get("/research/{project_id}/report")
+async def get_report(project_id: str):
+    if project_id not in projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    project = projects[project_id].get("project")
+    if not project or not project.final_report:
+        raise HTTPException(status_code=404, detail="Report not yet generated")
+    return {"report": project.final_report}
+
+@router.get("/health")
+async def health():
+    return {"status": "healthy", "agents": ["research", "analysis", "writing"]}
+# api/server.py
+import uvicorn
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from api.routes import router
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="Multi-Agent Financial Research System",
+        description="A collaborative multi-agent system for automated financial research, analysis, and report generation.",
+        version="2.0.0"
+    )
+    
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    
+    app.include_router(router, prefix="/api/v1")
+    
+    return app
+
+app = create_app()
+
+if __name__ == "__main__":
+    uvicorn.run("api.server:app", host="0.0.0.0", port=8000, reload=True)
+# main.py
+import asyncio
+import sys
+import argparse
+from orchestrator import Orchestrator
+from models import ResearchProject
+import json
+from datetime import datetime
+
+async def run_cli(topic: str, goal: str, company: str = None):
+    orchestrator = Orchestrator()
+    context = {"company": company} if company else {}
+    print(f"Starting research on: {topic}")
+    print(f"Goal: {goal}")
+    print("-" * 50)
+    
+    start_time = datetime.now()
+    project = await orchestrator.run_research(topic, goal, context)
+    end_time = datetime.now()
+    
+    print(f"\nProject Status: {project.status.value}")
+    print(f"Duration: {(end_time - start_time).total_seconds():.1f} seconds")
+    print(f"Tasks executed: {len(project.tasks)}")
+    
+    for task in project.tasks:
+        status_symbol = "✅" if task.status.value == "completed" else "❌" if task.status.value == "failed" else "⏳"
+        print(f"  {status_symbol} [{task.agent_role.value}] {task.description[:80]}...")
+        if task.error_message:
+            print(f"       Error: {task.error_message}")
+    
+    if project.final_report:
+        print("\n" + "="*60)
+        print("FINAL REPORT")
+        print("="*60)
+        # Print first 1500 chars
+        print(project.final_report[:1500])
+        if len(project.final_report) > 1500:
+            print("... (truncated)")
+        # Save to file
+        filename = f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write(project.final_report)
+        print(f"\nFull report saved to: {filename}")
+    else:
+        print("\nReport generation failed or incomplete.")
+    
+    # Print token usage estimate
+    estimated_tokens = len(project.tasks) * 50000  # rough estimate
+    print(f"\nEstimated token usage: ~{estimated_tokens:,} tokens")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Multi-Agent Financial Research System")
+    parser.add_argument("--topic", type=str, required=True, help="Research topic")
+    parser.add_argument("--goal", type=str, default="Comprehensive analysis and report", help="Research goal")
+    parser.add_argument("--company", type=str, help="Target company for analysis")
+    parser.add_argument("--server", action="store_true", help="Start as API server")
+    parser.add_argument("--port", type=int, default=8000, help="Server port")
+    
+    args = parser.parse_args()
+    
+    if args.server:
+        import uvicorn
+        uvicorn.run("api.server:app", host="0.0.0.0", port=args.port, reload=True)
+    else:
+        asyncio.run(run_cli(args.topic, args.goal, args.company))
